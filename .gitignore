@@ -1,0 +1,9 @@
+# Ignore everything by default. This repository intentionally contains only
+# the reproducible infrastructure and its documentation.
+*
+
+!.gitignore
+!README.md
+!Vagrantfile
+!ansible/
+!ansible/**

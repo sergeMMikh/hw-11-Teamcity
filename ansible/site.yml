@@ -1,0 +1,158 @@
+---
+- name: Install and configure Nexus Repository
+  hosts: nexus
+  gather_facts: true
+
+  pre_tasks:
+    - name: Create Nexus group
+      become: true
+      ansible.builtin.group:
+        name: "{{ nexus_user_group }}"
+        state: present
+
+    - name: Create Nexus user
+      become: true
+      ansible.builtin.user:
+        name: "{{ nexus_user_name }}"
+        group: "{{ nexus_user_group }}"
+        create_home: true
+        state: present
+
+    - name: Install Java 8
+      become: true
+      ansible.builtin.package:
+        name: "{{ ['openjdk-8-jdk'] if ansible_os_family == 'Debian' else ['java-1.8.0-openjdk', 'java-1.8.0-openjdk-devel'] }}"
+        state: present
+
+  tasks:
+    - name: Create Nexus directories
+      become: true
+      ansible.builtin.file:
+        path: "{{ item }}"
+        owner: "{{ nexus_user_name }}"
+        group: "{{ nexus_user_group }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ nexus_directory_log }}"
+        - "{{ nexus_directory_data }}"
+        - "{{ nexus_directory_data }}/etc"
+        - "{{ nexus_directory_package }}"
+        - "{{ nexus_directory_tmp }}"
+
+    - name: Download Nexus archive
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.get_url:
+        url: "{{ nexus_download_url }}/nexus-{{ nexus_version }}-unix.tar.gz"
+        dest: "{{ nexus_directory_package }}/nexus-{{ nexus_version }}.tar.gz"
+        mode: "0644"
+
+    - name: Unpack Nexus archive
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.unarchive:
+        src: "{{ nexus_directory_package }}/nexus-{{ nexus_version }}.tar.gz"
+        dest: "{{ nexus_directory_package }}"
+        remote_src: true
+        creates: "{{ nexus_directory_package }}/nexus-{{ nexus_version }}"
+
+    - name: Link Nexus home directory
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.file:
+        src: "{{ nexus_directory_package }}/nexus-{{ nexus_version }}"
+        dest: "{{ nexus_directory_home }}"
+        state: link
+
+    - name: Add NEXUS_HOME to the Nexus user environment
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.lineinfile:
+        path: "/home/{{ nexus_user_name }}/.bashrc"
+        line: "export NEXUS_HOME={{ nexus_directory_home }}"
+        create: true
+        mode: "0644"
+
+    - name: Configure the Nexus service account
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.lineinfile:
+        path: "{{ nexus_directory_home }}/bin/nexus.rc"
+        regexp: '^run_as_user='
+        line: 'run_as_user="{{ nexus_user_name }}"'
+        create: true
+        mode: "0644"
+
+    - name: Raise the open-files limit for Nexus
+      become: true
+      community.general.pam_limits:
+        domain: "{{ nexus_user_name }}"
+        limit_type: "-"
+        limit_item: nofile
+        value: "{{ nexus_ulimit }}"
+
+    - name: Install the Nexus systemd unit
+      become: true
+      ansible.builtin.template:
+        src: nexus.systemd.j2
+        dest: /etc/systemd/system/nexus.service
+        mode: "0644"
+      notify: Restart Nexus
+
+    - name: Render Nexus JVM options
+      become: true
+      ansible.builtin.template:
+        src: nexus.vmoptions.j2
+        dest: "{{ nexus_directory_home }}/bin/nexus.vmoptions"
+        owner: "{{ nexus_user_name }}"
+        group: "{{ nexus_user_group }}"
+        mode: "0644"
+      notify: Restart Nexus
+
+    - name: Render Nexus properties
+      become: true
+      ansible.builtin.template:
+        src: nexus.properties.j2
+        dest: "{{ nexus_directory_data }}/etc/nexus.properties"
+        owner: "{{ nexus_user_name }}"
+        group: "{{ nexus_user_group }}"
+        mode: "0644"
+      notify: Restart Nexus
+
+    - name: Configure the Nexus disk-space threshold
+      become: true
+      become_user: "{{ nexus_user_name }}"
+      ansible.builtin.lineinfile:
+        path: "{{ nexus_directory_home }}/etc/karaf/system.properties"
+        regexp: '^storage\.diskCache\.diskFreeSpaceLimit='
+        line: "storage.diskCache.diskFreeSpaceLimit={{ nexus_configuration_disk_free_space_limit }}"
+      when: nexus_configuration_disk_free_space_limit is not none
+      notify: Restart Nexus
+
+    - name: Enable and start Nexus
+      become: true
+      ansible.builtin.systemd:
+        name: nexus
+        enabled: "{{ nexus_service_enabled }}"
+        state: "{{ 'started' if nexus_service_start_on_boot else 'stopped' }}"
+        daemon_reload: true
+
+    - name: Apply pending Nexus restarts before checking the port
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for Nexus to listen
+      ansible.builtin.wait_for:
+        host: "{{ nexus_host if nexus_host != '0.0.0.0' else '127.0.0.1' }}"
+        port: "{{ nexus_port }}"
+        state: started
+        timeout: "{{ nexus_port_check_timeout }}"
+      when: nexus_service_start_on_boot
+
+  handlers:
+    - name: Restart Nexus
+      become: true
+      ansible.builtin.systemd:
+        name: nexus
+        state: restarted
+        daemon_reload: true
